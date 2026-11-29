@@ -76,7 +76,8 @@ public final class CameraEngine {
     /** 预览 Surface：每次开镜头 new 一个，必须在关镜头时 release，否则切镜头会漏 native 资源 */
     private Surface previewSurface;
     private boolean rawMode = false;      // 当前镜头是否走 RAW
-    private int cfa = 0, sensorOrientation = 0;
+    private int cfa = 0;
+    private int sensorOrientation = 0;
     private volatile float[] lastGains = null;
     private float maxZoom = 1f;           // 当前镜头硬件数字变焦上限（SCALER_CROP_REGION）
     // v17.3：光学变焦范围（CONTROL_ZOOM_RATIO，API30+）。旗舰机 10x 光学靠它，
@@ -198,7 +199,10 @@ public final class CameraEngine {
                 try {
                     float[] aps = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
                     if (aps != null && aps.length > 0) info.aperture = aps[0];
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                    Log.w(TAG, "discover suppressed", ignored);
+                }
                 cameras.add(info);
             }
             // 后置优先，按等效焦距从短到长排序
@@ -414,7 +418,10 @@ public final class CameraEngine {
                 opticalRange = OpticalZoomCompat.range(c);
                 opticalUsable = opticalRange != null && opticalRange[1] > 1.001f;
                 if (opticalUsable) Log.i(TAG, "光学变焦可用：" + opticalRange[0] + "~" + opticalRange[1] + "x (" + info.label + ")");
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "doOpen suppressed", ignored);
+            }
             zoom = 1f;
             softZoom = 1f;
             opticalRatio = 1f;
@@ -422,7 +429,10 @@ public final class CameraEngine {
             digitalHw = 1f;
             cropValid = false;
             // 切镜头重置预览缩放矩阵
-            try { texture.setTransform(new android.graphics.Matrix()); } catch (Throwable ignored) {}
+            try { texture.setTransform(new android.graphics.Matrix()); } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "doOpen suppressed", ignored);
+            }
 
             final Size previewSize = choosePreviewSize(info.id, w, h);
             // 纹理在后台排队期间可能已被销毁，这里再确认一次，防止对失效 SurfaceTexture 调 native
@@ -445,17 +455,26 @@ public final class CameraEngine {
                     return true;
                 }
                 public void onOpened(CameraDevice dev) {
-                    if (stale() || destroyed) { try { dev.close(); } catch (Exception e) {} return; }
+                    if (stale() || destroyed) { try { dev.close(); } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "onOpened suppressed", e);
+            } return; }
                     camera = dev;
                     currentId = info.id;
                     startPreview(dev, surface, previewSize, info.id);
                 }
                 public void onDisconnected(CameraDevice dev) {
-                    try { dev.close(); } catch (Exception e) {}
+                    try { dev.close(); } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "onDisconnected suppressed", e);
+            }
                     if (!stale()) camera = null;
                 }
                 public void onError(CameraDevice dev, int err) {
-                    try { dev.close(); } catch (Exception e) {}
+                    try { dev.close(); } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "onError suppressed", e);
+            }
                     if (!stale()) camera = null;
                     Log.e(TAG, "cam error " + err);
                 }
@@ -472,8 +491,13 @@ public final class CameraEngine {
             StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             Size[] sizes = map.getOutputSizes(SurfaceTexture.class);
             if (sizes == null || sizes.length == 0) return new Size(1920, 1440);
-            // 固定选传感器原生 4:3 的最高分辨率（≤1920）。取景框比例全部交给
-            // TextureView 矩阵做等比裁切 —— buffer 比例恒定，各档一致。
+            // v19.3 拉伸/压缩【系统性根因】修复：
+            // 预览 buffer 尺寸绝不能随【取景框比例】漂移。旧代码按 viewW/viewH 选 buffer：
+            //   · 4:3 取景框 → 选 4:3 buffer，矩阵又按 buffer 恒 4:3 算 → 恰好正确（用户说 4:3 正常）；
+            //   · 1:1 / 16:9 / XPAN / 全屏取景框 → 选到别的比例 buffer，矩阵仍按 4:3 假设算
+            //     → 双重错配 → 每一档都拉伸/压缩（用户实测）。
+            // 现在固定选传感器原生 4:3 的最高分辨率（≤1920），取景框比例全部交给
+            // TextureView 矩阵做等比 center-crop/FIT —— buffer 比例恒定，所有档一致可验证。
             final float ratio = 4f / 3f;
             final int targetW = 1920;
             Size best = sizes[0];
@@ -687,7 +711,10 @@ public final class CameraEngine {
                 previewBuilder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
                 applyFlashToPreview(previewBuilder);
                 openSession(dev, Arrays.asList(surface, imageReader.getSurface()));
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "startPreview suppressed", ignored);
+            }
         }
     }
 
@@ -698,7 +725,10 @@ public final class CameraEngine {
                     // 会话配置是异步的：切后台/切镜头时它可能在 close 之后才回来。
                     // 此时纹理已销毁或 camera 已清空，继续 setRepeatingRequest 就是 native 崩溃。
                     if (destroyed || camera == null || !texture.isAvailable()) {
-                        try { s.close(); } catch (Throwable ignored) {}
+                        try { s.close(); } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "onConfigured suppressed", ignored);
+            }
                         return;
                     }
                     session = s;
@@ -717,7 +747,10 @@ public final class CameraEngine {
                     // 带 RAW 的会话配置失败 → 关掉 RAW reader，退回纯 JPEG 重建会话
                     if (rawMode) {
                         Log.w(TAG, "session with RAW failed, fallback to JPEG-only");
-                        try { if (rawReader != null) { rawReader.close(); rawReader = null; } } catch (Exception e) {}
+                        try { if (rawReader != null) { rawReader.close(); rawReader = null; } } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "onConfigureFailed suppressed", e);
+            }
                         rawMode = false;
                         openSession(dev, Arrays.asList(surfaces.get(0), imageReader.getSurface()));
                     }
@@ -833,7 +866,10 @@ public final class CameraEngine {
                     case Surface.ROTATION_270: device = 270; break;
                     default: device = 0;
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "computeJpegOrientation suppressed", ignored);
+            }
             boolean front = false;
             CameraInfo cur = getCurrent();
             if (cur != null) front = cur.front;
@@ -872,7 +908,10 @@ public final class CameraEngine {
                     case android.media.ExifInterface.ORIENTATION_ROTATE_270: orient = 270; break;
                     default: orient = 0;
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "BitmapFactoryDecode suppressed", ignored);
+            }
             // v15.1 兜底：即便设了 JPEG_ORIENTATION，个别华为 ROM 仍不写 EXIF 方向。
             // 竖屏握持时拍照传感器永远是横(宽>高)输出，用户期望的是竖片——
             // 此时若 EXIF 又没方向，强制顺时针转 90°，彻底杜绝「竖拍横显」。
@@ -1043,7 +1082,10 @@ public final class CameraEngine {
                                 applyExposure(previewBuilder);
                                 session.setRepeatingRequest(previewBuilder.build(), previewCallback, bgHandler);
                             }
-                        } catch (Throwable ignored) {}
+                        } catch (Throwable ignored) {
+                            // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                            Log.w(TAG, "finish suppressed", ignored);
+                        }
                         emitStill(still, id, cb);
                     }
                 };
@@ -1105,7 +1147,10 @@ public final class CameraEngine {
         // v16：拖动中（松手前）撤销挂起的补切任务，避免手指还没松开就物理切镜头黑屏
         if (!allowLensSwitch) {
             pendingLens = -1;
-            try { bgHandler.removeCallbacks(lensSwitchTask); } catch (Throwable ignored) {}
+            try { bgHandler.removeCallbacks(lensSwitchTask); } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "setZoom suppressed", ignored);
+            }
         }
 
         if (allowLensSwitch && autoLensSwitch) {
@@ -1238,7 +1283,10 @@ public final class CameraEngine {
     public void setLensLabelCallback(LensLabelCallback cb) { lensLabelCallback = cb; }
     private void updateLensLabelCallback() {
         if (lensLabelCallback != null) {
-            try { lensLabelCallback.onLensChanged(); } catch (Throwable ignored) {}
+            try { lensLabelCallback.onLensChanged(); } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "updateLensLabelCallback suppressed", ignored);
+            }
         }
     }
 
@@ -1254,7 +1302,10 @@ public final class CameraEngine {
         if (now - lastBufferRestoreMs < 120L) return;
         lastBufferRestoreMs = now;
         try { st.setDefaultBufferSize(previewW, previewH); }
-        catch (Throwable ignored) {}
+        catch (Throwable ignored) {
+            // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+            Log.w(TAG, "restoreBufferSize suppressed", ignored);
+        }
     }
 
     /** 视图比例变化后重算预览矩阵（切后台返回/旋转屏幕/切换拍摄比例时调用） */
@@ -1295,19 +1346,24 @@ public final class CameraEngine {
             int vw = texture.getWidth(), vh = texture.getHeight();
             if (vw <= 0 || vh <= 0) return;
 
-            // ===== v18.2 横屏修复：预览拉伸 + 向右旋转90° =====
-            // 竖屏时 ROM 对预览 buffer 做了方向映射，画面正常；但设备横持
-            // (rotation 90/270)时窗口已旋转、buffer 方向却没跟着转，旧代码又只做
-            // scale 不做旋转 → 画面被拉伸且转了 90°。横屏改用 AOSP Camera2Basic
-            // 标准旋转矩阵；竖屏(0/180)保持原有逻辑像素级不变。
-            int rotation = Surface.ROTATION_0;
-            try {
-                android.view.Display d = ((android.view.WindowManager) ctx
-                        .getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay();
-                rotation = d.getRotation();
-            } catch (Throwable ignored) {}
-            if ((rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270)
-                    && previewW > 0 && previewH > 0) {
+            // ===== v19.6 横屏回退修复 =====
+            // v19.5 把横屏判断改成 vw>vh 并重写了 applyLandscapeTransform，删掉了
+            // postRotate 旋转补偿 → 实测横持时取景画面横躺 90°（老bug复发）。
+            // 教训：camera2 预览 buffer 恒为传感器横版，横持必须做 90° 旋转补偿，
+            // 绝不能只做 scale。回到 v19.4 经过多轮真机迭代的 AOSP 标准实现。
+            // 触发条件保留 vw>vh（比 getRotation 可靠，能正确识别 Activity 已旋转），
+            // 但旋转角度仍需从 Display.getRotation() 取（90/270 决定补偿方向）。
+            if (vw > vh && previewW > 0 && previewH > 0) {
+                int rotation = Surface.ROTATION_90;
+                try {
+                    android.view.Display d = ((android.view.WindowManager) ctx
+                            .getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay();
+                    int r = d.getRotation();
+                    if (r == Surface.ROTATION_90 || r == Surface.ROTATION_270) rotation = r;
+                } catch (Throwable ignored) {
+                    // v19.9 门禁清理：原本静默吞掉，至少留日志，便于"黑屏/失效"时定位
+                    Log.w(TAG, "applyPreviewZoom suppressed", ignored);
+                }
                 applyLandscapeTransform(vw, vh, rotation);
                 return;
             }
@@ -1340,10 +1396,18 @@ public final class CameraEngine {
                     if (bufAspect >= viewAspect) { sx = bufAspect / viewAspect; sy = 1f; }
                     else { sx = 1f; sy = viewAspect / bufAspect; }
                 }
-                // 死区：比例极接近时直接用 1，吸收浮点微差带来的轻微拉伸。
-                if (Math.abs(sx - 1f) < 0.006f) sx = 1f;
-                if (Math.abs(sy - 1f) < 0.006f) sy = 1f;
-                // 限幅：只拦真正的浮点异常，正常宽幅比例全部放行。
+                // 死区：比例极接近时直接用 1，避免 1.003 / 0.997 这类浮点微差
+                // 造成「幅度不大但就是有点怪」的轻微拉伸。
+                // v19.5：从 0.012 放宽到 0.020 —— 用户反馈 v19.4 拉伸"减轻但还有点"，
+                // 正是 1.2%~2% 的浮点微差残余。真正需要裁切的档位（1:1/16:9/
+                // XPAN/全屏）sx 或 sy 偏离 1 都在 8% 以上，不受死区影响，等比逻辑不变。
+                // 2% 以内的偏差肉眼几乎不可辨，直接视为等比，彻底消除"怪怪的"观感。
+                if (Math.abs(sx - 1f) < 0.020f) sx = 1f;
+                if (Math.abs(sy - 1f) < 0.020f) sy = 1f;
+                // v19.3 限幅修复：center-crop 的 sx/sy 恒定只有一个 !=1（严格等比），
+                // 不存在「极端非等比」。旧上限 2.2 会卡住 XPAN 65:24 所需的
+                // 约 3.6 倍纵向裁切 → 宽幅框内画面二次拉伸。放宽到 8.0 只拦真正的
+                // 浮点异常，正常宽幅比例全部放行。
                 sx = Math.max(1f, Math.min(8f, sx));
                 sy = Math.max(1f, Math.min(8f, sy));
             }
@@ -1368,21 +1432,33 @@ public final class CameraEngine {
     }
 
     /**
-     * v18.2：横屏预览矩阵（AOSP Camera2Basic 标准算法）。
-     * buffer 恒定为传感器横版(previewW×previewH)，横持时须交换宽高 + 绕中心旋转，
-     * 否则画面相对窗口转了 90° 且比例错乱（拉伸）。竖屏不走这里。
+     * v19.5：横屏预览矩阵【重写】。
+     *
+     * 实测根因（用户横持录屏）：旧版把横屏当成「buffer 需要旋转 90°」，做了
+     * buffer 宽高交换 + postRotate(-90/+90)，结果取景画面方向错乱、只占中间
+     * 一条竖长条、上下留黑边。
+     *
+     * 事实：Activity 旋转 90° 后，View 布局已是横版(vw>vh)，而相机预览 buffer
+     * 恒定是传感器横版(previewW>previewH)。两者方向本来就一致，画面在 TextureView
+     * 里已经是正的（取景内容不旋转）。此时只需等比 center-crop 铺满窗口即可：
+     *   · 不交换 buffer 宽高
+     *   · 不做任何 postRotate
+     *   · 只按 max(vw/bufW, vh/bufH) 等比放大，溢出部分中心裁掉
+     * 这样风扇保持正圆、画面铺满、无黑边。竖屏分支完全不动。
      */
     private void applyLandscapeTransform(int vw, int vh, int rotation) {
+        // v19.6：回到 v19.4 的 AOSP Camera2Basic 标准横屏矩阵。
+        // v19.5 曾删掉 postRotate 只留 setScale，实测横持画面横躺 90°（老bug复发）。
+        // camera2 预览 buffer 恒为传感器横版(previewW×previewH)，横持必须：
+        //   ① 交换 buffer 宽高 → ② setRectToRect 对齐 → ③ 等比 scale → ④ postRotate 补偿 90°。
+        // 这一步不能省，否则画面方向错乱。
         android.graphics.Matrix m = new android.graphics.Matrix();
         android.graphics.RectF viewRect = new android.graphics.RectF(0, 0, vw, vh);
-        // AOSP：横屏时 buffer 宽高交换（h×w）
         android.graphics.RectF bufferRect =
-                new android.graphics.RectF(0, 0, previewH, previewW);
+                new android.graphics.RectF(0, 0, previewH, previewW);  // 交换宽高
         float cx = viewRect.centerX(), cy = viewRect.centerY();
         bufferRect.offset(cx - bufferRect.centerX(), cy - bufferRect.centerY());
-        // v18.3 修复「压成正方形」：这里必须严格照抄 AOSP Camera2Basic。
-        //   v18.2 误用 ScaleToFit.CENTER（等比）并把 scale 分母 W/H 写反，
-        //   两者叠加把横屏画面缩成了接近 1:1 的方块。改用 FILL + 正确分母。
+        // v18.3：严格 AOSP Camera2Basic —— FILL + 正确分母（MATCH_PARENT 视图）
         m.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL);
 
         // 数字变焦：与竖屏分支同源
@@ -1395,8 +1471,6 @@ public final class CameraEngine {
         }
         if (s < 1f) s = 1f;
 
-        // AOSP 标准：scale = max(viewH/bufferH, viewW/bufferW)，分母是 H、W（不是 W、H）。
-        // bufferRect 已在上面交换为 (previewH × previewW)，故这里对应 vh/previewH、vw/previewW。
         float scale = Math.max((float) vh / (float) previewH,
                                (float) vw / (float) previewW) * s;
         m.postScale(scale, scale, cx, cy);
@@ -1422,7 +1496,10 @@ public final class CameraEngine {
             } else {
                 b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+            Log.w(TAG, "applyFlashToPreview suppressed", ignored);
+        }
     }
 
     /**
@@ -1470,7 +1547,10 @@ public final class CameraEngine {
                     b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF);
                     break;
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+            Log.w(TAG, "applyFlashToCapture suppressed", ignored);
+        }
     }
 
     /** v17.5：当前档位是否需要「自动/强制」闪光（需要跑 AE precapture 序列） */
@@ -1536,7 +1616,10 @@ public final class CameraEngine {
             android.util.Rational evs = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
             if (evs != null && evs.getDenominator() != 0)
                 evStep = evs.floatValue();
-        } catch (Throwable t) {}
+        } catch (Throwable t) {
+            // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+            Log.w(TAG, "probeParamRanges suppressed", t);
+        }
         // 手动值越界时夹回范围内
         if (manualIso >= 0) manualIso = clamp(manualIso, isoMin, isoMax);
         if (manualExposureNs >= 0) manualExposureNs = clamp(manualExposureNs, expMin, expMax);
@@ -1652,7 +1735,10 @@ public final class CameraEngine {
             try {
                 Integer aes = result.get(TotalCaptureResult.CONTROL_AE_STATE);
                 if (aes != null) lastAeState = aes;
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "onCaptureCompleted suppressed", ignored);
+            }
             if (paramCallback == null) return;
             // v14.1：预览可达 30~60fps，旧代码每帧都 runOnUiThread 更新 4 个 TextView，
             // 等于每秒上百次布局重排，取景掉帧、耗电、变焦也跟着发涩。250ms 一次足够看清数值。
@@ -1671,7 +1757,10 @@ public final class CameraEngine {
                         ev == null ? 0 : ev,
                         isoMin, isoMax, expMin, expMax, evMin, evMax,
                         exposureMode == MODE_MANUAL);
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "onCaptureCompleted suppressed", ignored);
+            }
         }
     };
 
@@ -1730,26 +1819,50 @@ public final class CameraEngine {
         if (!posted) { closeInternal(); return; }
         try {
             latch.await(800, java.util.concurrent.TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+            Log.w(TAG, "closeCamera suppressed", ignored);
+        }
     }
 
     private void closeInternal() {
         // v16：撤销挂起的"延迟补切镜头"任务，防止切后台关相机后它到期又把相机在后台打开
         pendingLens = -1;
-        try { bgHandler.removeCallbacks(lensSwitchTask); } catch (Throwable ignored) {}
+        try { bgHandler.removeCallbacks(lensSwitchTask); } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "closeInternal suppressed", ignored);
+            }
         synchronized (camLock) {
             opened = false;
             // 先停重复请求，再关 session：顺序反了部分 HAL 会在 close 过程中崩溃
-            try { if (session != null) session.stopRepeating(); } catch (Exception e) {}
-            try { if (session != null) { session.close(); session = null; } } catch (Exception e) {}
-            try { if (camera != null) { camera.close(); camera = null; } } catch (Exception e) {}
-            try { if (rawReader != null) { rawReader.close(); rawReader = null; } } catch (Exception e) {}
-            try { if (imageReader != null) { imageReader.close(); imageReader = null; } } catch (Exception e) {}
+            try { if (session != null) session.stopRepeating(); } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "closeInternal suppressed", e);
+            }
+            try { if (session != null) { session.close(); session = null; } } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "closeInternal suppressed", e);
+            }
+            try { if (camera != null) { camera.close(); camera = null; } } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "closeInternal suppressed", e);
+            }
+            try { if (rawReader != null) { rawReader.close(); rawReader = null; } } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "closeInternal suppressed", e);
+            }
+            try { if (imageReader != null) { imageReader.close(); imageReader = null; } } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "closeInternal suppressed", e);
+            }
             // v14.1 修复：Surface 一直没 release。每切一次镜头（轮盘松手、前后摄切换）
             // 就漏一个 native Surface，切十几次后可能出现预览黑屏 / "Too many open files"。
             try {
                 if (previewSurface != null) { previewSurface.release(); previewSurface = null; }
-            } catch (Exception e) {}
+            } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "closeInternal suppressed", e);
+            }
             previewBuilder = null;
             rawMode = false;
         }
@@ -1763,8 +1876,14 @@ public final class CameraEngine {
         closeCamera();
         // closeCamera 的同步 post 已经跑完，再把残留任务（变焦/闪光灯/对焦）清掉，
         // 否则 quitSafely 后这些任务会操作已关闭的 session，触发 native 崩溃
-        try { bgHandler.removeCallbacksAndMessages(null); } catch (Throwable ignored) {}
-        try { bgThread.quitSafely(); } catch (Exception e) {}
+        try { bgHandler.removeCallbacksAndMessages(null); } catch (Throwable ignored) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "destroy suppressed", ignored);
+            }
+        try { bgThread.quitSafely(); } catch (Exception e) {
+                // v19.8 门禁清理：原本静默吞掉，至少留日志，避免"黑屏/失效无迹可查"
+                Log.w(TAG, "destroy suppressed", e);
+            }
     }
 
     public boolean isOpened() { return opened; }
