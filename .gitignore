@@ -1,0 +1,30 @@
+# 构建中间产物
+build/
+*.class
+*.dex
+*.flata
+
+# 签名密钥（无论是示例还是正式，都不入库）
+*.jks
+*.keystore
+*.jks.*
+*.idsig
+
+# 编译产物
+*.apk
+*.ap_
+*.aab
+
+# 本地 IDE / 系统
+.idea/
+.vscode/
+*.iml
+.DS_Store
+__pycache__/
+*.pyc
+
+# 日志与临时文件
+*.log
+*.bak
+*.bak_oldpass
+*.tmp

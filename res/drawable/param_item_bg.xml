@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v16.5 底部参数条单项背景：深色半透明圆角矩形 + 淡金描边（不遮挡预览、文字清晰） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#99000000"/>
+    <stroke android:color="#66C9A063" android:width="1dp"/>
+    <corners android:radius="6dp"/>
+    <padding android:left="2dp" android:top="2dp" android:right="2dp" android:bottom="2dp"/>
+</shape>
